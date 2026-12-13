@@ -63,6 +63,8 @@
 //   standalone（本地测试）：node comfy-relay.mjs --standalone --port 39123 --backend 127.0.0.1:8188
 //     可选：--ready-marker <文本>、--require-backend、--log-file <路径>、
 //           --control-key <密钥>（≥16 字符）、--comfy-base <ComfyUI 根>、--help
+//  鉴权（2026-12-14 起 fail-closed）：/_relay/* 管理端点无 controlKey 时一律 403；
+//     要无鉴权跑只能显式加 --allow-no-control-key（本机调试口，默认关）。
 //  诊断：node comfy-relay.mjs --probe-env（打印本机安装探测 JSON 后退出）
 //
 // 退出码：0 OK / 1 INTERNAL / 2 BACKEND_UNREACHABLE（requireBackend 时）/ 3 USAGE / 7 PORT
@@ -225,6 +227,7 @@ const USAGE = `用法：
   --require-backend       启动时后端不可达则退出码 2（默认关闭：attach 模式下后端可后起）
   --log-file <路径>       追加写日志文件（启动时 >5MiB 滚动为 <路径>.1）
   --control-key <密钥>    /_relay/* 管理端点密钥（≥16 字符）；受管模式由配置提供
+  --allow-no-control-key  显式关闭管理端点鉴权（仅本机调试用；不加则无密钥一律 403）
   --comfy-base <路径>     ComfyUI 安装根（可选；不传则由本机安装探测自动识别）
   --client-id <id>        后端 /ws 订阅与提交共用的 clientId（默认 comfyui-relay）
   --probe-env             打印本机 ComfyUI 安装探测结果（JSON）后退出（诊断用）
@@ -256,6 +259,7 @@ function validateConfig(raw, sourceLabel) {
     backendWaitMs: 8_000,
     logFile: null,
     controlKey: null,
+    allowNoControlKey: false,
     comfyBase: null,
     clientId: "comfyui-relay-" + randomBytes(4).toString("hex"),
     appDataDir: null,
@@ -289,6 +293,8 @@ function validateConfig(raw, sourceLabel) {
   }
   if (typeof raw.logFile === "string" && raw.logFile.trim()) out.logFile = raw.logFile.trim();
   if (typeof raw.controlKey === "string" && raw.controlKey.length >= 16) out.controlKey = raw.controlKey;
+  // 无鉴权调试口（2026-12-14）：只有显式 true 才认，缺省/其他值一律 false（fail-closed）。
+  if (raw.allowNoControlKey === true) out.allowNoControlKey = true;
   if (typeof raw.comfyBase === "string" && raw.comfyBase.trim()) out.comfyBase = raw.comfyBase.trim();
   if (typeof raw.clientId === "string" && raw.clientId.trim()) out.clientId = raw.clientId.trim();
   // app-data 根目录（2026-10-30）：仅用于定位节点适配档案目录 <appDataDir>/node-adapters
@@ -332,6 +338,8 @@ function loadConfig(argv) {
     backend: { host: "127.0.0.1", port: 8188 },
     requireBackend: argv.includes("--require-backend"),
     logRequests: true,
+    // 调试口：显式 --allow-no-control-key 才关闭管理端点鉴权；默认 fail-closed
+    allowNoControlKey: argv.includes("--allow-no-control-key"),
   };
   const portText = getFlag("--port");
   if (portText !== null) {
@@ -353,13 +361,15 @@ function loadConfig(argv) {
   if (controlKey) raw.controlKey = controlKey;
   // 安全（2026-10-21）：显式传了 --control-key 但不合法时必须硬失败。
   // 原行为：validateConfig 里 <16 字符直接静默丢弃 → config.controlKey=undefined
-  //        → controlOk() 的「未配置密钥就开放」分支放行 → 整个 /_relay/* 变成无鉴权。
+  //        → 旧 controlOk() 的「未配置密钥就开放」分支放行 → 整个 /_relay/* 变成无鉴权。
   // 后果：传错密钥 = 把管理端点（含 backend/stop）裸露给任何人。
   // 实测事故：测试传 --control-key testkey123（10 字符）导致本机 ComfyUI 被误杀。
+  // 2026-12-14：controlOk 已改 fail-closed（无密钥即拒绝），即便密钥被丢弃也不会再开放；
+  //   这里仍保持硬失败——静默降级会让调用方误以为自己已带鉴权。
   if (controlKey && String(controlKey).length < 16) {
     console.error(`[comfy-relay] --control-key 太短（${String(controlKey).length} 字符，需 ≥16）。`);
-    console.error("[comfy-relay] 拒绝以「无鉴权」状态启动：管理端点会被任意调用（含停止服务）。");
-    console.error("[comfy-relay] 请传入长度足够的密钥，或根本不传（本地调试可省略，那样会显式警告）。");
+    console.error("[comfy-relay] 拒绝启动：密钥不合法时不会退化成无鉴权，但也不该让调用方误以为已启用鉴权。");
+    console.error("[comfy-relay] 请传入长度足够的密钥；本机无鉴权调试请改用 --allow-no-control-key。");
     process.exit(2);
   }
   const comfyBase = getFlag("--comfy-base");
@@ -3997,8 +4007,13 @@ async function handleHistory(req, res) {
   }
 }
 
+// 管理端点鉴权闸（2026-12-14 fail-closed）：
+// 未配置 controlKey 时默认拒绝，不再「未配置即开放」。唯一例外是显式开关 allowNoControlKey
+// （standalone 加 --allow-no-control-key，默认关）。
+// 依据：市场审核 CHANGES_REQUESTED 口径「扩展自建本机回环控制面必须校验调用方鉴权令牌」。
+// 原「未配置就开放」分支会让本机任意进程调到管理端点（含停止服务、覆写 LLM 网关配置）。
 function controlOk(req) {
-  if (!config || !config.controlKey) return true; // 未配置密钥时开放（启动时已 warn）
+  if (!config || !config.controlKey) return Boolean(config && config.allowNoControlKey === true);
   const got = req.headers["x-comfy-relay-key"];
   if (typeof got !== "string" || !got) return false;
   const a = Buffer.from(got);
@@ -6003,13 +6018,17 @@ async function main() {
   loadPreviewCfg();    // 出图实时预览配置（落盘回读；默认关）
   loadLaunchCfg();     // 启动参数与启动前环境变量（落盘回读；默认空 = 改造前行为）
   if (!config.controlKey && config.mode === "managed") {
-    warn("受管模式未配置 controlKey：/_relay 管理端点将开放（应由 App 配置）");
+    warn("受管模式未配置 controlKey：/_relay 管理端点一律 403（fail-closed）。应由 App 下发 controlKey。");
   }
-  // standalone（手动调试）不传密钥是允许的，但必须把风险说清楚：
-  // 管理端点含 backend/stop，无鉴权任何人可调。
+  // standalone（手动调试）：无密钥同样 fail-closed；要无鉴权跑必须显式加 --allow-no-control-key。
   if (!config.controlKey && config.mode !== "managed") {
-    warn("standalone 模式未配置 controlKey：/_relay 管理端点（含停止服务）**无鉴权开放**。" +
-         "本地调试可接受，但不要暴露到外部网络；生产请传 --control-key（≥16 字符）。");
+    if (config.allowNoControlKey) {
+      warn("standalone 已显式开启 --allow-no-control-key：/_relay 管理端点（含停止服务）**无鉴权开放**。" +
+           "仅限本机调试，不要暴露到外部网络，调试完请去掉该开关或改用 --control-key。");
+    } else {
+      warn("standalone 未配置 controlKey：/_relay 管理端点一律 403（fail-closed）。" +
+           "请传 --control-key（≥16 字符）；确需无鉴权调试再显式加 --allow-no-control-key。");
+    }
   }
 
   if (config.requireBackend) await waitBackendOrExit(config);
